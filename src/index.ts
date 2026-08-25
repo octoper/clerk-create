@@ -9,7 +9,7 @@ import prompts from 'prompts'
 import task from 'tasuku'
 
 const cliArgV = cli({
-  name: 'creact-clerk',
+  name: 'create-clerk-app',
   flags: {
     projectPath: {
       type: String,
@@ -20,6 +20,15 @@ const cliArgV = cli({
       type: String,
       alias: 't',
       description: 'Template',
+    },
+    yes: {
+      type: Boolean,
+      alias: 'y',
+      description: 'Skip prompts and use defaults',
+    },
+    mode: {
+      type: String,
+      description: 'Interaction mode: human or agent',
     },
   },
   parameters: ['[projectPath]'],
@@ -37,6 +46,7 @@ type FrameworkVariant = {
   display: string
   customCommand?: string
 }
+type InteractionMode = 'human' | 'agent'
 
 const FRAMEWORKS: Framework[] = [
   {
@@ -56,10 +66,13 @@ const FRAMEWORKS: Framework[] = [
   // Add more templates
 ]
 
+const DEFAULT_DIR = 'clerk-app'
+const DEFAULT_TEMPLATE = 'nextjs-app-router'
+
 async function copy(src: string, dest: string) {
   const stat = await fs.stat(src)
   if (stat.isDirectory()) {
-    copyDir(src, dest)
+    await copyDir(src, dest)
   } else {
     await fs.copyFile(src, dest)
   }
@@ -70,7 +83,7 @@ async function copyDir(srcDir: string, destDir: string) {
   for (const file of await fs.readdir(srcDir)) {
     const srcFile = path.resolve(srcDir, file)
     const destFile = path.resolve(destDir, file)
-    copy(srcFile, destFile)
+    await copy(srcFile, destFile)
   }
 }
 
@@ -78,10 +91,44 @@ function formatTargetDir(targetDir: string | undefined) {
   return targetDir?.trim().replaceAll(/\/+$/g, '')
 }
 
-const DEFAULT_DIR = 'clerk-app'
+function resolveMode(mode: string | undefined): InteractionMode {
+  if (mode === 'human' || mode === 'agent') {
+    return mode
+  }
+
+  if (mode) {
+    throw new Error(`${pc.red('✖')} Invalid mode "${mode}". Use "human" or "agent".`)
+  }
+
+  return process.stdin.isTTY ? 'human' : 'agent'
+}
+
+function resolveTemplate(template: string): {
+  framework: Framework
+  variant: FrameworkVariant
+} {
+  for (const framework of FRAMEWORKS) {
+    const variant = framework.variants.find(
+      (candidate) => `${framework.name}-${candidate.name}` === template,
+    )
+
+    if (variant) {
+      return { framework, variant }
+    }
+  }
+
+  const supportedTemplates = FRAMEWORKS.flatMap((framework) =>
+    framework.variants.map((variant) => `${framework.name}-${variant.name}`),
+  )
+  throw new Error(
+    `${pc.red('✖')} Unknown template "${template}". Supported templates: ${supportedTemplates.join(', ')}`,
+  )
+}
 
 async function init() {
-  const argTargetDir = formatTargetDir(cliArgV._.projectPath)
+  const argTargetDir = formatTargetDir(
+    cliArgV._.projectPath || cliArgV.flags.projectPath,
+  )
   const argTemplate = cliArgV.flags.template
 
   if (cliArgV.flags.help) {
@@ -89,74 +136,84 @@ async function init() {
     return
   }
 
+  const mode = resolveMode(cliArgV.flags.mode)
+  const nonInteractive = Boolean(cliArgV.flags.yes) || mode === 'agent'
   let targetDir = argTargetDir || DEFAULT_DIR
-  let template = argTemplate || 'nextjs-app-router'
-
-  let result: prompts.Answers<'projectPath' | 'framework' | 'variant'>
+  let template = argTemplate || DEFAULT_TEMPLATE
 
   try {
-    result = await prompts(
-      [
+    if (!nonInteractive && !argTargetDir) {
+      const result: prompts.Answers<'projectPath'> = await prompts(
         {
           type: 'text',
           name: 'projectPath',
           message: 'Project path',
-          initial: DEFAULT_DIR,
-          onState: (state) => {
-            targetDir = formatTargetDir(state.value) || DEFAULT_DIR
-          },
+          initial: targetDir,
         },
         {
-          type: 'select',
-          name: 'framework',
-          message: `Which framework do you want to use?`,
-          initial: 0,
-          choices: FRAMEWORKS.map((framework) => ({
-            title: framework.display,
-            value: framework,
-          })),
-        },
-        {
-          type: 'select',
-          name: 'variant',
-          message: 'Which variant do you want to use?',
-          choices: (prev: Framework) => {
-            return prev.variants.map((variant: FrameworkVariant) => ({
-              title: variant.display,
-              value: variant,
-            }))
+          onCancel: () => {
+            throw new Error(`${pc.red('✖')} Operation cancelled`)
           },
         },
-        // Add package manager selection and install dependencies
-      ],
-      {
-        onCancel: () => {
-          throw new Error(`${pc.red('✖')} Operation cancelled`)
+      )
+      targetDir = formatTargetDir(result.projectPath) || DEFAULT_DIR
+    }
+
+    if (!nonInteractive && !argTemplate) {
+      const result: prompts.Answers<'framework' | 'variant'> = await prompts(
+        [
+          {
+            type: 'select',
+            name: 'framework',
+            message: 'Which framework do you want to use?',
+            initial: 0,
+            choices: FRAMEWORKS.map((framework) => ({
+              title: framework.display,
+              value: framework,
+            })),
+          },
+          {
+            type: 'select',
+            name: 'variant',
+            message: 'Which variant do you want to use?',
+            choices: (prev: Framework) => {
+              return prev.variants.map((variant: FrameworkVariant) => ({
+                title: variant.display,
+                value: variant,
+              }))
+            },
+          },
+          // Add package manager selection and install dependencies
+        ],
+        {
+          onCancel: () => {
+            throw new Error(`${pc.red('✖')} Operation cancelled`)
+          },
         },
-      },
-    )
-  } catch (error: any) {
-    console.log(error.message)
+      )
+      template = `${result.framework.name}-${result.variant.name}`
+    }
+  } catch (error) {
+    console.log(error instanceof Error ? error.message : String(error))
     return
   }
 
-  const { framework, variant } = result
-
-  template = template || `${framework.name}-${variant.name}`
-
+  const { framework, variant } = resolveTemplate(template)
   const root = path.join(cwd, targetDir)
+  const clerkInitCommand = nonInteractive
+    ? 'npx -y clerk@latest --mode agent init -y'
+    : 'npx -y clerk@latest init'
 
   const renameFiles: Record<string, string | undefined> = {
     _gitignore: '.gitignore',
   }
 
-  task(
+  await task(
     `Start creating a new Clerk app in ${root}...`,
     async ({ setTitle, setOutput }) => {
       const rootExists = await fsExists(root)
 
       setTitle(pc.bold('Initializing project...'))
-
       if (!rootExists) {
         await fs.mkdir(root, { recursive: true })
       }
@@ -166,7 +223,6 @@ async function init() {
         '../..',
         `templates/${template}`,
       )
-
       const write = async (file: string, content?: string) => {
         const targetPath = path.join(root, renameFiles[file] ?? file)
         if (content) {
@@ -180,19 +236,22 @@ async function init() {
       for (const file of files) {
         await write(file)
       }
-
       setOutput(`
-Project ${framework.display} (${framework.variant}) with Clerk 🍪 created in ${targetDir} directory 🚀
+Project ${framework.display} (${variant.display}) with Clerk 🍪 created in ${targetDir} directory 🚀
 
 🔒 Next steps:
 
 ${pc.green('$')}  cd ${targetDir}
 ${pc.green('$')}  npm install
+${pc.green('$')}  ${clerkInitCommand}
+${pc.green('$')}  npx -y clerk@latest doctor
+${pc.green('$')}  npm run dev
 `)
     },
   )
 }
 
 init().catch((error) => {
-  console.error(error)
+  console.error(error instanceof Error ? error.message : error)
+  process.exitCode = 1
 })
